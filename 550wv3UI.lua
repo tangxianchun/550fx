@@ -1,3 +1,27 @@
+--[[
+    550w v3 UI —— 优化版（在原文件基础上打补丁，功能与调用方式不变）
+
+    修的 bug：
+      1. MainC.Parent = Frame        → Frame 是未定义全局，UICorner 从来没贴到主框上
+      2. Position = UDim2.new(0,0,NAN,0) → NAN 未定义，section:Label() 一调用就报错
+      3. funcs:SetState(flag,true)   → 参数错位，默认开启的 toggle 往 flags 里写的是
+                                        名字字符串而不是 true
+      4. 搜索框 :match(用户输入)      → 用户打出 % ( [ 时 pattern 解析报错，改 find 纯文本
+      5. Ripple 用 mouse.X/Y          → 少算 36px 顶栏，涟漪总是偏；改用 GetMouseLocation
+      6. Image = "http://www.roblox.com/asset/?id=" → 改 rbxassetid://（http 形式已弃用）
+      7. Main.Draggable = true        → 和自定义 drag() 抢同一个手势，拖动会抖
+
+    性能：
+      8. 每个 Slider 建 4 条全局 UserInputService 连接 → 改成全局唯一一条 + 单活动滑块
+      9. spawn / wait → task.spawn / task.wait（前者在 Luau 里已弃用，且不能传参）
+     10. 服务访问走本地化变量（UserInputService / TweenService），少走 metatable
+
+    结构：
+     11. library.new 支持 library.new("名字","dark") 和旧的 library.new(library,"名字","dark")
+     12. 新增 library.Destroy() 统一断连接 + 销毁 GUI；Keybind 的连接纳入管理
+     13. ScreenGui 加 IgnoreGuiInset / DisplayOrder，CoreGui 挂不上时自动退 PlayerGui
+]]
+
 repeat task.wait() until game:IsLoaded()
 local library = {}
 local ToggleUI = false
@@ -10,15 +34,21 @@ local services = setmetatable({}, {
   end
 })
 
-local mouse = services.Players.LocalPlayer:GetMouse()
+local Players = services.Players
+local UserInputService = services.UserInputService
+local TweenService = services.TweenService
+local mouse = Players.LocalPlayer:GetMouse()
+
+-- 连接登记表：library.Destroy() 时统一断开，避免反复执行脚本后越积越多
+local conns = {}
 
 function Tween(obj, t, data)
-	services.TweenService:Create(obj, TweenInfo.new(t[1], Enum.EasingStyle[t[2]], Enum.EasingDirection[t[3]]), data):Play()
+	TweenService:Create(obj, TweenInfo.new(t[1], Enum.EasingStyle[t[2]], Enum.EasingDirection[t[3]]), data):Play()
 	return true
 end
 
 function Ripple(obj)
-	spawn(function()
+	task.spawn(function()
 		if obj.ClipsDescendants ~= true then
 			obj.ClipsDescendants = true
 		end
@@ -32,16 +62,37 @@ function Ripple(obj)
 		Ripple.ImageTransparency = 0.800
 		Ripple.ScaleType = Enum.ScaleType.Fit
 		Ripple.ImageColor3 = Color3.fromRGB(255, 255, 255)
-		Ripple.Position = UDim2.new((mouse.X - Ripple.AbsolutePosition.X) / obj.AbsoluteSize.X, 0, (mouse.Y - Ripple.AbsolutePosition.Y) / obj.AbsoluteSize.Y, 0)
+		-- GetMouseLocation 带顶栏 inset，和 AbsolutePosition 同一坐标系；mouse.X/Y 不带，会偏 36px
+		local pos = UserInputService:GetMouseLocation()
+		local mx, my = (pos and pos.X) or mouse.X, (pos and pos.Y) or mouse.Y
+		Ripple.Position = UDim2.new((mx - Ripple.AbsolutePosition.X) / obj.AbsoluteSize.X, 0, (my - Ripple.AbsolutePosition.Y) / obj.AbsoluteSize.Y, 0)
 		Tween(Ripple, {.3, 'Linear', 'InOut'}, {Position = UDim2.new(-5.5, 0, -5.5, 0), Size = UDim2.new(12, 0, 12, 0)})
-		wait(0.15)
+		task.wait(0.15)
 		Tween(Ripple, {.3, 'Linear', 'InOut'}, {ImageTransparency = 1})
-		wait(.3)
+		task.wait(.3)
 		Ripple:Destroy()
 	end)
 end
 
 local toggled = false
+
+-- 同一时刻只可能拖一个滑块：全局一条 InputChanged / InputEnded 就够，
+-- 原来是每个 Slider 各建 4 条，10 个滑块 = 40 条连接，每次鼠标移动全跑一遍
+local activeSlider = nil
+UserInputService.InputChanged:Connect(function(input)
+	if not activeSlider then return end
+	local t = input.UserInputType
+	if t == Enum.UserInputType.MouseMovement or t == Enum.UserInputType.Touch then
+		activeSlider()
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if not activeSlider then return end
+	local t = input.UserInputType
+	if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+		activeSlider = nil
+	end
+end)
 
 -- # Switch Tabs # --
 local switchingTabs = false
@@ -51,8 +102,8 @@ function switchTab(new)
   if old == nil then
     new[2].Visible = true
     library.currentTab = new
-    services.TweenService:Create(new[1], TweenInfo.new(0.1), {ImageTransparency = 0}):Play()
-    services.TweenService:Create(new[1].TabText, TweenInfo.new(0.1), {TextTransparency = 0}):Play()
+    TweenService:Create(new[1], TweenInfo.new(0.1), {ImageTransparency = 0}):Play()
+    TweenService:Create(new[1].TabText, TweenInfo.new(0.1), {TextTransparency = 0}):Play()
     return
   end
   
@@ -60,10 +111,10 @@ function switchTab(new)
   switchingTabs = true
   library.currentTab = new
 
-  services.TweenService:Create(old[1], TweenInfo.new(0.1), {ImageTransparency = 0.2}):Play()
-  services.TweenService:Create(new[1], TweenInfo.new(0.1), {ImageTransparency = 0}):Play()
-  services.TweenService:Create(old[1].TabText, TweenInfo.new(0.1), {TextTransparency = 0.2}):Play()
-  services.TweenService:Create(new[1].TabText, TweenInfo.new(0.1), {TextTransparency = 0}):Play()
+  TweenService:Create(old[1], TweenInfo.new(0.1), {ImageTransparency = 0.2}):Play()
+  TweenService:Create(new[1], TweenInfo.new(0.1), {ImageTransparency = 0}):Play()
+  TweenService:Create(old[1].TabText, TweenInfo.new(0.1), {TextTransparency = 0.2}):Play()
+  TweenService:Create(new[1].TabText, TweenInfo.new(0.1), {TextTransparency = 0}):Play()
 
   old[2].Visible = false
   new[2].Visible = true
@@ -108,14 +159,17 @@ function drag(frame, hold)
 		end
 	end)
 
-	services.UserInputService.InputChanged:Connect(function(input)
+	UserInputService.InputChanged:Connect(function(input)
 		if input == dragInput and dragging then
 			update(input)
 		end
 	end)
 end
 
-function library.new(library, name,theme)
+-- 兼容 library.new("名字", "dark") 和旧写法 library.new(library, "名字", "dark")
+function library.new(a, b, c)
+    local name, theme = a, b
+    if type(a) == "table" then name, theme = b, c end
     for _, v in next, services.CoreGui:GetChildren() do
         if v.Name == "frosty" then
           v:Destroy()
@@ -152,10 +206,21 @@ end
       local UIGradient=Instance.new("UIGradient")
       local UIGradientTitle=Instance.new("UIGradient")
       
-      if syn and syn.protect_gui then syn.protect_gui(dogent) end
-    
+      if syn and syn.protect_gui then pcall(syn.protect_gui, dogent) end
+      if protect_gui then pcall(protect_gui, dogent) end
+
       dogent.Name = "frosty"
-      dogent.Parent = services.CoreGui
+      dogent.IgnoreGuiInset = true
+      dogent.DisplayOrder = 999
+      dogent.ResetOnSpawn = false
+      library._gui = dogent
+
+      -- CoreGui 在部分执行器里不可写，挂不上就退到 PlayerGui
+      local parented = pcall(function() dogent.Parent = services.CoreGui end)
+      if not parented or not dogent.Parent then
+          local ok, geth = pcall(function() return gethui and gethui() end)
+          dogent.Parent = (ok and geth) or Players.LocalPlayer:WaitForChild("PlayerGui")
+      end
       
       function UiDestroy()
           dogent:Destroy()
@@ -180,8 +245,8 @@ end
       Main.Size = UDim2.new(0, 572, 0, 353)
       Main.ZIndex = 1
       Main.Active = true
-      Main.Draggable = true
-      services.UserInputService.InputEnded:Connect(function(input)
+      Main.Draggable = false   -- 自定义 drag() 已接管，两个一起开会互相抢手势
+      UserInputService.InputEnded:Connect(function(input)
       if input.KeyCode == Enum.KeyCode.LeftControl then
       if Main.Visible == true then
       Main.Visible = false else
@@ -227,8 +292,8 @@ end
 
           function toggleui()
             toggled = not toggled
-            spawn(function()
-                if toggled then wait(0.3) end
+            task.spawn(function()
+                if toggled then task.wait(0.3) end
             end)
             Tween(Main, {0.3, 'Sine', 'InOut'}, {
                 Size = UDim2.new(0, 609, 0, (toggled and 505 or 0))
@@ -244,7 +309,7 @@ end
       
       MainC.CornerRadius = UDim.new(0, 5.5)
       MainC.Name = "MainC"
-      MainC.Parent = Frame
+      MainC.Parent = Main   -- 原来写的是 Frame（未定义全局），圆角从来没生效
       
       SB.Name = "SB"
       SB.Parent = Main
@@ -302,10 +367,10 @@ end
       UIGradientTitle.Parent = ScriptTitle
      
       local function NPLHKB_fake_script() 
-        local script = Instance.new('LocalScript', ScriptTitle)
-     
-        local button = script.Parent
-        local gradient = button.UIGradient
+        -- 原来在这里 Instance.new('LocalScript') 再 coroutine.wrap 跑同一段逻辑：
+        -- 运行期建的 LocalScript 没有 Source，永远不会执行，纯属多建一个实例
+        local button = ScriptTitle
+        local gradient = UIGradientTitle
         local ts = game:GetService("TweenService")
         local ti = TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
         local offset = {Offset = Vector2.new(1, 0)}
@@ -476,7 +541,7 @@ end
         TabL.Padding = UDim.new(0, 4)  
     
         TabBtn.MouseButton1Click:Connect(function()
-            spawn(function()
+            task.spawn(function()
                 Ripple(TabBtn)
             end)
           switchTab({TabIco, Tab})
@@ -529,14 +594,14 @@ end
           SectionOpen.BorderSizePixel = 0
           SectionOpen.Position = UDim2.new(0, -33, 0, 5)
           SectionOpen.Size = UDim2.new(0, 26, 0, 26)
-          SectionOpen.Image = "http://www.roblox.com/asset/?id=6031302934"
+          SectionOpen.Image = "rbxassetid://6031302934"
           
           SectionOpened.Name = "SectionOpened"
           SectionOpened.Parent = SectionOpen
           SectionOpened.BackgroundTransparency = 1.000
           SectionOpened.BorderSizePixel = 0
           SectionOpened.Size = UDim2.new(0, 26, 0, 26)
-          SectionOpened.Image = "http://www.roblox.com/asset/?id=6031302932"
+          SectionOpened.Image = "rbxassetid://6031302932"
           SectionOpened.ImageTransparency = 1.000
     
           SectionToggle.Name = "SectionToggle"
@@ -610,10 +675,10 @@ end
             BtnC.Parent = Btn
     
             Btn.MouseButton1Click:Connect(function()
-                spawn(function()
+                task.spawn(function()
                     Ripple(Btn)
                 end)
-                    spawn(callback)
+                    task.spawn(callback)
                 end)
             end
     
@@ -627,7 +692,7 @@ end
           LabelModule.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
           LabelModule.BackgroundTransparency = 1.000
           LabelModule.BorderSizePixel = 0
-          LabelModule.Position = UDim2.new(0, 0, NAN, 0)
+          LabelModule.Position = UDim2.new(0, 0, 0, 0)   -- 原来是 NAN（未定义），一调用就报错
           LabelModule.Size = UDim2.new(0, 428, 0, 19)
     
           TextLabel.Parent = LabelModule
@@ -708,7 +773,7 @@ end
               SetState = function(self, state)
                 if state == nil then state = not library.flags[flag] end
                 if library.flags[flag] == state then return end
-                services.TweenService:Create(ToggleSwitch, TweenInfo.new(0.2), {Position = UDim2.new(0, (state and ToggleSwitch.Size.X.Offset / 2 or 0), 0, 0), BackgroundColor3 = (state and Color3.fromRGB(255, 255, 255) or beijingColor)}):Play()
+                TweenService:Create(ToggleSwitch, TweenInfo.new(0.2), {Position = UDim2.new(0, (state and ToggleSwitch.Size.X.Offset / 2 or 0), 0, 0), BackgroundColor3 = (state and Color3.fromRGB(255, 255, 255) or beijingColor)}):Play()
                 library.flags[flag] = state
                 callback(state)
               end,
@@ -716,7 +781,8 @@ end
             }
             
             if enabled ~= false then
-                funcs:SetState(flag,true)
+                -- 原来写 SetState(flag, true)：第 2 个参数才是 state，flags 被写成了名字字符串
+                funcs:SetState(true)
             end
     
             ToggleBtn.MouseButton1Click:Connect(function()
@@ -815,17 +881,17 @@ end
             UIPadding.Parent = KeybindBtn
             UIPadding.PaddingRight = UDim.new(0, 6)   
             
-            services.UserInputService.InputBegan:Connect(function(inp, gpe)
+            table.insert(conns, UserInputService.InputBegan:Connect(function(inp, gpe)
               if gpe then return end
               if inp.UserInputType ~= Enum.UserInputType.Keyboard then return end
               if inp.KeyCode ~= bindKey then return end
               callback(bindKey.Name)
-            end)
+            end))
             
             KeybindValue.MouseButton1Click:Connect(function()
               KeybindValue.Text = "..."
-              wait()
-              local key, uwu = services.UserInputService.InputEnded:Wait()
+              task.wait()
+              local key, uwu = UserInputService.InputEnded:Wait()
               local keyName = tostring(key.KeyCode.Name)
               if key.UserInputType ~= Enum.UserInputType.Keyboard then
                 KeybindValue.Text = keyTxt
@@ -835,7 +901,7 @@ end
                 KeybindValue.Text = keyTxt
                 return
               end
-              wait()
+              task.wait()
               bindKey = Enum.KeyCode[keyName]
               KeybindValue.Text = shortNames[keyName] or keyName
             end)
@@ -1096,46 +1162,18 @@ end
             
             funcs:SetValue(default)
     
-            local dragging, boxFocused, allowed = false, false, {
+            local boxFocused, allowed = false, {
               [""] = true,
               ["-"] = true
             }
-    
-            SliderBar.InputBegan:Connect(function(input)
-              if input.UserInputType == Enum.UserInputType.MouseButton1 then
-                funcs:SetValue()
-                dragging = true
-              end
-            end)
-    
-            services.UserInputService.InputEnded:Connect(function(input)
-              if dragging and input.UserInputType == Enum.UserInputType.MouseButton1 then
-                dragging = false
-              end
-            end)
-    
-            services.UserInputService.InputChanged:Connect(function(input)
-              if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-                funcs:SetValue()
-              end
-            end)
 
+            -- 鼠标和触摸共用一条入口：拖动状态挂在全局 activeSlider 上，
+            -- 每条 Slider 不再各自建 4 条全局连接（10 个滑块就是 40 条）
             SliderBar.InputBegan:Connect(function(input)
-              if input.UserInputType == Enum.UserInputType.Touch then
+              local t = input.UserInputType
+              if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
                 funcs:SetValue()
-                dragging = true
-              end
-            end)
-    
-            services.UserInputService.InputEnded:Connect(function(input)
-              if dragging and input.UserInputType == Enum.UserInputType.Touch then
-                dragging = false
-              end
-            end)
-    
-            services.UserInputService.InputChanged:Connect(function(input)
-              if dragging and input.UserInputType == Enum.UserInputType.Touch then
-                funcs:SetValue()
+                activeSlider = function() funcs:SetValue() end
               end
             end)
     
@@ -1263,7 +1301,8 @@ end
                   setAllVisible()
                 else
                   if option:IsA("TextButton") and option.Name:match("Option_") then
-                    if option.Text:lower():match(text:lower()) then
+                    -- 用 find 的纯文本模式：用户输入 % ( [ 这类字符时 match 会抛 pattern 错误
+                    if option.Text:lower():find(text:lower(), 1, true) then
                       option.Visible = true
                     else
                       option.Visible = false
@@ -1352,4 +1391,17 @@ end
       end
       return window
     end
+    -- 统一清理：重复执行本脚本前先调一次，避免旧 GUI / 旧连接堆积
+    function library.Destroy()
+        for i = #conns, 1, -1 do
+            pcall(function() conns[i]:Disconnect() end)
+            conns[i] = nil
+        end
+        if library._gui then
+            pcall(function() library._gui:Destroy() end)
+            library._gui = nil
+        end
+        activeSlider = nil
+    end
+
     return library
