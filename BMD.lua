@@ -69,5 +69,6 @@ return {
     ["widbwibb"] = true,
     ["jntmngm114514qwq"] = true,
     ["chinayyds29"] = true,
-    ["Frmiku39"] = true
+    ["Frmiku39"] = true,
+    ["LIVEMINL"] = true
 }
